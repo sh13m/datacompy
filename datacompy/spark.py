@@ -813,6 +813,77 @@ class SparkSQLCompare(BaseCompare):
 
         return mismatch_df.limit(sample_count)
 
+    def _sample_mismatches_for_report(self, sample_count: int) -> List[Any]:
+        """Sample mismatches for all unequal columns in one Spark action.
+
+        Each unequal compared column gets its own ``filter`` + ``limit`` branch
+        (same per-column cap as :meth:`sample_mismatch`). Branches are normalized
+        to a shared schema, unioned, and materialized with a single
+        ``toPandas()``, then split back into per-column frames for rendering.
+
+        Join-only compares (samples come from unique rows) fall back to the
+        default per-column path.
+        """
+        if sample_count <= 0:
+            return []
+
+        unequal_columns = [
+            col["column"] for col in self.column_stats if col["unequal_cnt"] > 0
+        ]
+        if not unequal_columns:
+            return []
+
+        # Unique-row sampling uses a different shape/source than intersect
+        # mismatches, so it cannot share the unioned plan.
+        if self.only_join_columns() or any(
+            column in self.join_columns for column in unequal_columns
+        ):
+            return [
+                self.sample_mismatch(column, sample_count, for_display=True)
+                for column in unequal_columns
+            ]
+
+        F = get_spark_functions(self.intersect_rows)
+        join_aliases = [
+            F.col(f"{c}_{self.df1_name}").alias(c) for c in self.join_columns
+        ]
+        mismatches = [
+            self.intersect_rows.where(F.col(f"{column}_match") == False)  # noqa: E712
+            .select(
+                F.lit(column).alias("_sample_column"),
+                *join_aliases,
+                F.col(f"{column}_{self.df1_name}").alias("_val_df1"),
+                F.col(f"{column}_{self.df2_name}").alias("_val_df2"),
+            )
+            .limit(sample_count)
+            for column in unequal_columns
+        ]
+        unioned = (
+            mismatches[0]
+            if len(mismatches) == 1
+            else reduce(lambda left, right: left.unionByName(right), mismatches)
+        )
+        pdf = unioned.toPandas()
+
+        samples: List[Any] = []
+        for column in unequal_columns:
+            col_pdf = pdf.loc[pdf["_sample_column"].eq(column)].drop(
+                columns=["_sample_column"]
+            )
+            col_pdf = col_pdf.rename(
+                columns={
+                    "_val_df1": f"{column} ({self.df1_name})",
+                    "_val_df2": f"{column} ({self.df2_name})",
+                }
+            )
+            ordered = [
+                *self.join_columns,
+                f"{column} ({self.df1_name})",
+                f"{column} ({self.df2_name})",
+            ]
+            samples.append(col_pdf.loc[:, ordered].reset_index(drop=True))
+        return samples
+
     def all_mismatch(
         self, ignore_matching_cols: bool = False
     ) -> "pyspark.sql.DataFrame":
