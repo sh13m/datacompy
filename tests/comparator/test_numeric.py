@@ -99,6 +99,63 @@ def test_polars_numeric_comparator_symmetric_is_stricter():
         assert result.to_list() == expected
 
 
+@pytest.mark.skipif(
+    not hasattr(pl.Expr, "is_close"),
+    reason="polars Expr.is_close requires >= 1.32",
+)
+def test_polars_numeric_comparator_native_is_close_matches_fallback(monkeypatch):
+    # Native is_close and the hand-rolled symmetric path must agree, including
+    # order-independence, NaNs, nulls, and infinities.
+    comparator = PolarsNumericComparator()
+    df = pl.DataFrame(
+        {
+            "a": [
+                100.0,
+                1.0,
+                float("nan"),
+                float("nan"),
+                None,
+                float("inf"),
+                float("inf"),
+                float("-inf"),
+            ],
+            "b": [
+                101.005,
+                1.5,
+                float("nan"),
+                1.0,
+                None,
+                float("inf"),
+                float("-inf"),
+                float("-inf"),
+            ],
+        }
+    )
+    kwargs = {"rtol": 0.01, "atol": 0, "symmetric": True}
+
+    native = df.select(_polars_compare(comparator, df, **kwargs)).to_series().to_list()
+
+    monkeypatch.delattr(pl.Expr, "is_close")
+    fallback = (
+        df.select(_polars_compare(comparator, df, **kwargs)).to_series().to_list()
+    )
+
+    assert (
+        native
+        == fallback
+        == [
+            True,
+            False,
+            True,
+            False,
+            True,
+            True,
+            False,
+            True,
+        ]
+    )
+
+
 @pytest.mark.parametrize("symmetric", [False, True])
 def test_polars_numeric_comparator_infinity_handling(symmetric):
     comparator = PolarsNumericComparator()
