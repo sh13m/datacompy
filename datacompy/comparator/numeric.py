@@ -146,8 +146,8 @@ class PolarsNumericComparator(BaseComparator):
         col2: pl.Expr,
         dtype1: pl.DataType,
         dtype2: pl.DataType,
-        rtol=1e-5,
-        atol=1e-8,
+        rtol: float = 1e-5,
+        atol: float = 1e-8,
         symmetric: bool = False,
     ) -> pl.Expr | None:
         """
@@ -205,21 +205,29 @@ class PolarsNumericComparator(BaseComparator):
             if not rtol and not atol:
                 return exact
 
-            if symmetric:
-                tolerance = pl.max_horizontal(
-                    pl.lit(float(atol)),
-                    rtol * pl.max_horizontal(cast1.abs(), cast2.abs()),
+            if symmetric and hasattr(pl.Expr, "is_close"):
+                # Expr.is_close (Polars >= 1.32) matches math.isclose;
+                # exact comparison handles null/null.
+                isclose = cast1.is_close(
+                    cast2, abs_tol=atol, rel_tol=rtol, nans_equal=True
                 )
             else:
-                tolerance = atol + rtol * cast2.abs()
+                if symmetric:
+                    tolerance = pl.max_horizontal(
+                        pl.lit(float(atol)),
+                        rtol * pl.max_horizontal(cast1.abs(), cast2.abs()),
+                    )
+                else:
+                    tolerance = atol + rtol * cast2.abs()
 
-            # Only apply the tolerance to finite values. Exact comparison
-            # handles equal infinities, NaNs, and nulls.
-            isclose = (
-                cast1.is_finite()
-                & cast2.is_finite()
-                & ((cast1 - cast2).abs() <= tolerance)
-            )
+                # Only apply the tolerance to finite values. Exact comparison
+                # handles equal infinities, NaNs, and nulls.
+                isclose = (
+                    cast1.is_finite()
+                    & cast2.is_finite()
+                    & ((cast1 - cast2).abs() <= tolerance)
+                )
+
             return (exact | isclose).fill_null(False)
 
         return None
